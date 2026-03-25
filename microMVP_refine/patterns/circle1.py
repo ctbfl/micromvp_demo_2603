@@ -3,7 +3,7 @@ import math
 def GetPath(num, bound):
     paths = [list() for x in range(num)]
 
-    radius = bound.height / 2
+    radius = bound.height / 2 * 0.8
     center = ((bound.l + bound.r) / 2, (bound.u + bound.d) / 2)
     step1 = 2 * math.pi / num
     step2 = 2 * math.pi / 50
