@@ -1,2 +1,2 @@
-ap_port: /dev/tty.usbmodem1101
+ap_port: /dev/tty.usbmodem31401
 camera_index: 0

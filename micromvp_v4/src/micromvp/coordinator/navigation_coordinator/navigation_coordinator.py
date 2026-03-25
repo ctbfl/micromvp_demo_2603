@@ -155,6 +155,32 @@ class NavigationCoordinator(Coordinator):
         # Start web server
         self._start_webserver()
 
+        # Global speed arbitration / multi-robot collision avoidance
+        nav_controller = next(
+            (c for c in self._controllers.values() if isinstance(c, NavigationController)),
+            None,
+        )
+        self._user_global_speed = nav_controller.max_speed if nav_controller is not None else 0.3
+        self._avoidance_horizon_s = 2.0
+        self._avoidance_sample_dt = 0.1
+        self._avoidance_time_window_s = 0.3
+        body_length = max(self._ws_config.car_width, self._ws_config.car_height)
+        self._avoidance_warning_distance = body_length * 2.0
+        self._avoidance_danger_distance = body_length * 1.2
+        self._avoidance_warning_scale = 0.6
+        self._avoidance_danger_scale = 0.2
+        self._avoidance_slow_rate = 4.0
+        self._avoidance_recover_rate = 1.5
+        self._avoidance_pair_lock_s = 0.9
+        self._avoidance_applied_scales: Dict[int, float] = {
+            robot_id: 1.0 for robot_id in self._controllers
+        }
+        self._avoidance_target_scales: Dict[int, float] = {
+            robot_id: 1.0 for robot_id in self._controllers
+        }
+        self._avoidance_pair_locks: Dict[Tuple[int, int], Tuple[int, float]] = {}
+        self._avoidance_last_timestamp: Optional[float] = None
+
     def _default_robot_geometry(self) -> List[Tuple[float, float]]:
         """Create default robot geometry for RVG path planning.
 
@@ -548,9 +574,7 @@ class NavigationCoordinator(Coordinator):
         Args:
             speed: New speed value [0, 1]
         """
-        for controller in self._controllers.values():
-            if hasattr(controller, "set_speed"):
-                controller.set_speed(speed)
+        self._user_global_speed = max(0.0, min(1.0, speed))
 
     def on_rotation_input(self, input_text: str) -> None:
         """
@@ -872,6 +896,234 @@ class NavigationCoordinator(Coordinator):
             self._pending_path = None
             self._pending_goto_theta = None
 
+    def _path_arc_lengths(self, path: List[Point]) -> List[float]:
+        arc = [0.0]
+        for i in range(len(path) - 1):
+            x0, y0 = path[i]
+            x1, y1 = path[i + 1]
+            arc.append(arc[-1] + math.hypot(x1 - x0, y1 - y0))
+        return arc
+
+    def _project_position_to_path_s(self, position: Point, path: List[Point], arc: List[float]) -> float:
+        if len(path) <= 1:
+            return 0.0
+
+        px, py = position
+        best_s = 0.0
+        best_dist2 = float("inf")
+
+        for i in range(len(path) - 1):
+            (proj_x, proj_y), t = self._project_point_to_segment(position, path[i], path[i + 1])
+            dx = px - proj_x
+            dy = py - proj_y
+            dist2 = dx * dx + dy * dy
+            if dist2 < best_dist2:
+                best_dist2 = dist2
+                seg_len = math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1])
+                best_s = arc[i] + t * seg_len
+
+        return best_s
+
+    def _point_at_path_s(self, path: List[Point], arc: List[float], target_s: float) -> Point:
+        if not path:
+            return 0.0, 0.0
+        if len(path) == 1:
+            return path[0]
+
+        total_s = arc[-1]
+        target_s = max(0.0, min(total_s, target_s))
+        for i in range(len(path) - 1):
+            if target_s <= arc[i + 1]:
+                seg_len = arc[i + 1] - arc[i]
+                if seg_len <= 1e-9:
+                    return path[i + 1]
+                t = (target_s - arc[i]) / seg_len
+                x0, y0 = path[i]
+                x1, y1 = path[i + 1]
+                return x0 + t * (x1 - x0), y0 + t * (y1 - y0)
+
+        return path[-1]
+
+    def _project_point_to_segment(
+        self,
+        p: Point,
+        a: Point,
+        b: Point,
+    ) -> Tuple[Point, float]:
+        ax, ay = a
+        bx, by = b
+        px, py = p
+
+        vx = bx - ax
+        vy = by - ay
+        denom = vx * vx + vy * vy
+        if denom <= 1e-12:
+            return a, 0.0
+
+        t = ((px - ax) * vx + (py - ay) * vy) / denom
+        t = max(0.0, min(1.0, t))
+        return (ax + t * vx, ay + t * vy), t
+
+    def _estimate_prediction_speed(self, controller: NavigationController) -> float:
+        state = controller.car_state
+        body_length = max(self._ws_config.car_width, self._ws_config.car_height)
+        nominal_speed = body_length * max(0.4, controller.max_speed)
+        return max(state.linear_velocity, nominal_speed)
+
+    def _predict_future_occupancy(
+        self,
+        robot_id: int,
+        controller: NavigationController,
+    ) -> Optional[List[Dict[str, float]]]:
+        path = controller.path
+        if len(path) < 2 or controller._nav_state != NavigationState.FOLLOWING:
+            return None
+
+        arc = self._path_arc_lengths(path)
+        current_s = self._project_position_to_path_s(
+            (controller.car_state.x, controller.car_state.y),
+            path,
+            arc,
+        )
+        travel_speed = self._estimate_prediction_speed(controller)
+        samples: List[Dict[str, float]] = []
+        t = 0.0
+        while t <= self._avoidance_horizon_s + 1e-9:
+            sample_s = current_s + travel_speed * t
+            sample_x, sample_y = self._point_at_path_s(path, arc, sample_s)
+            samples.append({
+                "robot_id": float(robot_id),
+                "t": t,
+                "x": sample_x,
+                "y": sample_y,
+            })
+            t += self._avoidance_sample_dt
+
+        state = controller.car_state
+        state.metadata["avoidance_prediction_speed"] = travel_speed
+        return samples
+
+    def _detect_pair_conflict(
+        self,
+        robot_a: int,
+        samples_a: List[Dict[str, float]],
+        robot_b: int,
+        samples_b: List[Dict[str, float]],
+    ) -> Optional[Dict[str, float]]:
+        best_conflict: Optional[Dict[str, float]] = None
+        best_score = float("inf")
+
+        for sample_a in samples_a:
+            for sample_b in samples_b:
+                time_delta = abs(sample_a["t"] - sample_b["t"])
+                if time_delta > self._avoidance_time_window_s:
+                    continue
+
+                dist = math.hypot(sample_a["x"] - sample_b["x"], sample_a["y"] - sample_b["y"])
+                if dist > self._avoidance_warning_distance:
+                    continue
+
+                score = dist + time_delta * self._avoidance_warning_distance
+                if score >= best_score:
+                    continue
+
+                best_score = score
+                best_conflict = {
+                    "robot_a": float(robot_a),
+                    "robot_b": float(robot_b),
+                    "t_a": sample_a["t"],
+                    "t_b": sample_b["t"],
+                    "distance": dist,
+                }
+
+        return best_conflict
+
+    def _resolve_conflict_yield_robot(self, conflict: Dict[str, float], now_ts: float) -> Tuple[int, float]:
+        robot_a = int(conflict["robot_a"])
+        robot_b = int(conflict["robot_b"])
+        pair_key = (min(robot_a, robot_b), max(robot_a, robot_b))
+        locked = self._avoidance_pair_locks.get(pair_key)
+        if locked is not None and locked[1] > now_ts:
+            yield_robot = locked[0]
+        else:
+            t_a = conflict["t_a"]
+            t_b = conflict["t_b"]
+            if abs(t_a - t_b) <= 0.05:
+                yield_robot = max(robot_a, robot_b)
+            elif t_a < t_b:
+                yield_robot = robot_b
+            else:
+                yield_robot = robot_a
+
+        self._avoidance_pair_locks[pair_key] = (yield_robot, now_ts + self._avoidance_pair_lock_s)
+        scale = (
+            self._avoidance_danger_scale
+            if conflict["distance"] <= self._avoidance_danger_distance
+            else self._avoidance_warning_scale
+        )
+        return yield_robot, scale
+
+    def _apply_avoidance_speed_scales(self, now_ts: float) -> None:
+        predictions: Dict[int, List[Dict[str, float]]] = {}
+        target_scales = {robot_id: 1.0 for robot_id in self._controllers}
+
+        for robot_id, controller in self._controllers.items():
+            if not isinstance(controller, NavigationController):
+                continue
+            samples = self._predict_future_occupancy(robot_id, controller)
+            if samples:
+                predictions[robot_id] = samples
+
+        active_ids = sorted(predictions.keys())
+        for i, robot_a in enumerate(active_ids):
+            for robot_b in active_ids[i + 1:]:
+                conflict = self._detect_pair_conflict(
+                    robot_a,
+                    predictions[robot_a],
+                    robot_b,
+                    predictions[robot_b],
+                )
+                if conflict is None:
+                    continue
+                yield_robot, scale = self._resolve_conflict_yield_robot(conflict, now_ts)
+                target_scales[yield_robot] = min(target_scales[yield_robot], scale)
+
+        self._avoidance_target_scales = target_scales
+
+        expired_pairs = [
+            pair_key
+            for pair_key, (_yield_robot, expires_at) in self._avoidance_pair_locks.items()
+            if expires_at <= now_ts
+        ]
+        for pair_key in expired_pairs:
+            self._avoidance_pair_locks.pop(pair_key, None)
+
+    def _update_effective_speeds(self, observations: Dict[int, RobotObservation]) -> None:
+        timestamps = [obs.timestamp for obs in observations.values()]
+        now_ts = max(timestamps) if timestamps else time.time()
+        if self._avoidance_last_timestamp is None:
+            dt = self._avoidance_sample_dt
+        else:
+            dt = max(0.02, min(0.5, now_ts - self._avoidance_last_timestamp))
+        self._avoidance_last_timestamp = now_ts
+
+        self._apply_avoidance_speed_scales(now_ts)
+
+        for robot_id, controller in self._controllers.items():
+            applied_scale = self._avoidance_applied_scales.get(robot_id, 1.0)
+            target_scale = self._avoidance_target_scales.get(robot_id, 1.0)
+            rate = self._avoidance_slow_rate if target_scale < applied_scale else self._avoidance_recover_rate
+            alpha = min(1.0, rate * dt)
+            applied_scale += (target_scale - applied_scale) * alpha
+            applied_scale = max(0.0, min(1.0, applied_scale))
+            self._avoidance_applied_scales[robot_id] = applied_scale
+
+            if hasattr(controller, "set_speed"):
+                controller.set_speed(self._user_global_speed * applied_scale)
+            if hasattr(controller, "car_state"):
+                controller.car_state.metadata["avoidance_target_scale"] = target_scale
+                controller.car_state.metadata["avoidance_applied_scale"] = applied_scale
+
     # -------------------------------------------------------------------------
     # Coordinator Interface
     # -------------------------------------------------------------------------
@@ -899,6 +1151,8 @@ class NavigationCoordinator(Coordinator):
         if aruco_obstacles is not None:
             with self._aruco_obstacles_lock:
                 self._aruco_obstacles = aruco_obstacles
+
+        self._update_effective_speeds(observations)
 
         actions: Dict[int, Action] = {}
 
@@ -1118,6 +1372,11 @@ class NavigationCoordinator(Coordinator):
             self._obstacles = []
         with self._aruco_obstacles_lock:
             self._aruco_obstacles = []
+        self._avoidance_pair_locks = {}
+        self._avoidance_last_timestamp = None
+        for robot_id in self._controllers:
+            self._avoidance_target_scales[robot_id] = 1.0
+            self._avoidance_applied_scales[robot_id] = 1.0
         super().reset()
 
     def close(self) -> None:

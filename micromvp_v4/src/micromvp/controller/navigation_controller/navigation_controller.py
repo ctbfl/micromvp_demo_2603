@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import time
+import threading
 from typing import List, Optional, Tuple
 from enum import Enum, auto
 
@@ -174,6 +175,7 @@ class NavigationController(Controller):
 
         # ---- deadband ----
         self._wheel_deadband = 0.05
+        self._state_lock = threading.RLock()
 
     # ---------------------------
     # Properties
@@ -181,11 +183,13 @@ class NavigationController(Controller):
 
     @property
     def path(self) -> List[Point]:
-        return self._path.copy()
+        with self._state_lock:
+            return self._path.copy()
 
     @property
     def path_index(self) -> int:
-        return self._path_index
+        with self._state_lock:
+            return self._path_index
 
     @property
     def lookahead_distance(self) -> float:
@@ -197,19 +201,22 @@ class NavigationController(Controller):
 
     @property
     def is_following_path(self) -> bool:
-        return self._nav_state == NavigationState.FOLLOWING
+        with self._state_lock:
+            return self._nav_state == NavigationState.FOLLOWING
 
     @property
     def is_rotating(self) -> bool:
-        return self._nav_state in (NavigationState.ROTATING, NavigationState.ROTATION_STABLE)
+        with self._state_lock:
+            return self._nav_state in (NavigationState.ROTATING, NavigationState.ROTATION_STABLE)
 
     @property
     def is_busy(self) -> bool:
-        return self._nav_state not in (
-            NavigationState.IDLE,
-            NavigationState.FINISHED_PATH,
-            NavigationState.ROTATION_DONE,
-        )
+        with self._state_lock:
+            return self._nav_state not in (
+                NavigationState.IDLE,
+                NavigationState.FINISHED_PATH,
+                NavigationState.ROTATION_DONE,
+            )
 
     # ---------------------------
     # Path preprocessing
@@ -267,96 +274,101 @@ class NavigationController(Controller):
     # ---------------------------
 
     def set_path(self, path: List[Point]) -> None:
-        # cancel rotation if any
-        self._target_theta = None
-        self._rotation_stable_start = None
-        self._on_rotation_done_callback = None
-        self._car_state.metadata.pop("target_theta", None)
+        with self._state_lock:
+            # cancel rotation if any
+            self._target_theta = None
+            self._rotation_stable_start = None
+            self._on_rotation_done_callback = None
+            self._car_state.metadata.pop("target_theta", None)
 
-        self.car_size = max(self._ws_config.car_width, self._ws_config.car_height)
+            self.car_size = max(self._ws_config.car_width, self._ws_config.car_height)
 
-        self._path_raw = list(path)
-        max_step = self._max_point_gap_ratio * self.car_size
-        self._path = self._resample_path(self._path_raw, max_step)
-        self._build_prefix_s()
+            self._path_raw = list(path)
+            max_step = self._max_point_gap_ratio * self.car_size
+            self._path = self._resample_path(self._path_raw, max_step)
+            self._build_prefix_s()
 
-        self._path_index = 0
-        self._prev_cte = None
-        self._prev_cte_time = None
-        self._cte_dot_filt = 0.0
+            self._path_index = 0
+            self._prev_cte = None
+            self._prev_cte_time = None
+            self._cte_dot_filt = 0.0
 
-        if self._path:
-            self._nav_state = NavigationState.FOLLOWING
-            self._car_state.status_label = "FOLLOWING"
-            self._car_state.metadata["path"] = self._path
-            self._car_state.metadata["path_index"] = self._path_index
-        else:
-            self._nav_state = NavigationState.IDLE
-            self._car_state.status_label = "IDLE"
-            self._car_state.metadata.pop("path", None)
-            self._car_state.metadata.pop("path_index", None)
+            if self._path:
+                self._nav_state = NavigationState.FOLLOWING
+                self._car_state.status_label = "FOLLOWING"
+                self._car_state.metadata["path"] = self._path
+                self._car_state.metadata["path_index"] = self._path_index
+            else:
+                self._nav_state = NavigationState.IDLE
+                self._car_state.status_label = "IDLE"
+                self._car_state.metadata.pop("path", None)
+                self._car_state.metadata.pop("path_index", None)
 
-        self._car_state.metadata.pop("target_point", None)
+            self._car_state.metadata.pop("target_point", None)
 
     def clear_path(self) -> None:
-        self._path_raw = []
-        self._path = []
-        self._path_s = []
-        self._path_index = 0
+        with self._state_lock:
+            self._path_raw = []
+            self._path = []
+            self._path_s = []
+            self._path_index = 0
 
-        self._prev_cte = None
-        self._prev_cte_time = None
-        self._cte_dot_filt = 0.0
+            self._prev_cte = None
+            self._prev_cte_time = None
+            self._cte_dot_filt = 0.0
 
-        if self._nav_state not in (NavigationState.ROTATING, NavigationState.ROTATION_STABLE):
-            self._nav_state = NavigationState.IDLE
-            self._car_state.status_label = "IDLE"
+            if self._nav_state not in (NavigationState.ROTATING, NavigationState.ROTATION_STABLE):
+                self._nav_state = NavigationState.IDLE
+                self._car_state.status_label = "IDLE"
 
-        self._car_state.metadata.pop("path", None)
-        self._car_state.metadata.pop("path_index", None)
-        self._car_state.metadata.pop("target_point", None)
+            self._car_state.metadata.pop("path", None)
+            self._car_state.metadata.pop("path_index", None)
+            self._car_state.metadata.pop("target_point", None)
 
     def rotate_to(self, target_theta: float, on_done: Optional[callable] = None) -> None:
-        # Normalize [0, 360)
-        self._target_theta = target_theta % 360.0
-        self._rotation_stable_start = None
-        self._on_rotation_done_callback = on_done
+        with self._state_lock:
+            # Normalize [0, 360)
+            self._target_theta = target_theta % 360.0
+            self._rotation_stable_start = None
+            self._on_rotation_done_callback = on_done
 
-        # clear path task
-        self._path_raw = []
-        self._path = []
-        self._path_s = []
-        self._path_index = 0
-        self._car_state.metadata.pop("path", None)
-        self._car_state.metadata.pop("path_index", None)
-        self._car_state.metadata.pop("target_point", None)
+            # clear path task
+            self._path_raw = []
+            self._path = []
+            self._path_s = []
+            self._path_index = 0
+            self._car_state.metadata.pop("path", None)
+            self._car_state.metadata.pop("path_index", None)
+            self._car_state.metadata.pop("target_point", None)
 
-        # reset PD state
-        self._prev_cte = None
-        self._prev_cte_time = None
-        self._cte_dot_filt = 0.0
+            # reset PD state
+            self._prev_cte = None
+            self._prev_cte_time = None
+            self._cte_dot_filt = 0.0
 
-        self._nav_state = NavigationState.ROTATING
-        self._car_state.status_label = "ROTATING"
-        self._car_state.metadata["target_theta"] = self._target_theta
+            self._nav_state = NavigationState.ROTATING
+            self._car_state.status_label = "ROTATING"
+            self._car_state.metadata["target_theta"] = self._target_theta
 
     def cancel_rotation(self) -> None:
-        self._target_theta = None
-        self._rotation_stable_start = None
-        self._on_rotation_done_callback = None
+        with self._state_lock:
+            self._target_theta = None
+            self._rotation_stable_start = None
+            self._on_rotation_done_callback = None
 
-        if self._path:
-            self._nav_state = NavigationState.FOLLOWING
-            self._car_state.status_label = "FOLLOWING"
-        else:
-            self._nav_state = NavigationState.IDLE
-            self._car_state.status_label = "IDLE"
+            if self._path:
+                self._nav_state = NavigationState.FOLLOWING
+                self._car_state.status_label = "FOLLOWING"
+            else:
+                self._nav_state = NavigationState.IDLE
+                self._car_state.status_label = "IDLE"
 
-        self._car_state.metadata.pop("target_theta", None)
+            self._car_state.metadata.pop("target_theta", None)
 
     def step(self, observation: RobotObservation) -> Action:
-        self.update(observation)
-        return self.calculate_action()
+        with self._state_lock:
+            self.update(observation)
+            return self.calculate_action()
 
     def update(self, observation: RobotObservation) -> None:
         prev_x = self._car_state.x
@@ -732,29 +744,31 @@ class NavigationController(Controller):
     # ---------------------------
 
     def reset(self) -> None:
-        super().reset()
+        with self._state_lock:
+            super().reset()
 
-        self._path_raw = []
-        self._path = []
-        self._path_s = []
-        self._path_index = 0
-        self._prev_timestamp = None
+            self._path_raw = []
+            self._path = []
+            self._path_s = []
+            self._path_index = 0
+            self._prev_timestamp = None
 
-        self._prev_cte = None
-        self._prev_cte_time = None
-        self._cte_dot_filt = 0.0
+            self._prev_cte = None
+            self._prev_cte_time = None
+            self._cte_dot_filt = 0.0
 
-        self._target_theta = None
-        self._rotation_stable_start = None
-        self._on_rotation_done_callback = None
+            self._target_theta = None
+            self._rotation_stable_start = None
+            self._on_rotation_done_callback = None
 
-        self._nav_state = NavigationState.IDLE
-        self._car_state.status_label = "IDLE"
+            self._nav_state = NavigationState.IDLE
+            self._car_state.status_label = "IDLE"
 
-        self._car_state.metadata.pop("path", None)
-        self._car_state.metadata.pop("path_index", None)
-        self._car_state.metadata.pop("target_point", None)
-        self._car_state.metadata.pop("target_theta", None)
+            self._car_state.metadata.pop("path", None)
+            self._car_state.metadata.pop("path_index", None)
+            self._car_state.metadata.pop("target_point", None)
+            self._car_state.metadata.pop("target_theta", None)
 
     def set_speed(self, speed: float) -> None:
-        self._max_speed = max(0.0, min(1.0, speed))
+        with self._state_lock:
+            self._max_speed = max(0.0, min(1.0, speed))
