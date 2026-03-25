@@ -188,9 +188,6 @@ def main():
             "draw_curve_callback": True,
         },
         "control_panel": [
-            {"type": "label", "text": "=== Navigation ==="},
-            {"type": "label", "text": "Draw path / click to go"},
-            {"type": "label", "text": ""},
             {
                 "type": "continuous_slider",
                 "label": "Robot Speed",
@@ -198,25 +195,12 @@ def main():
                 "default": args.max_speed,
                 "callback_name": "set_robot_speed",
             },
-            {"type": "label", "text": ""},
             {
                 "type": "input",
                 "label": "Rotate to:",
                 "placeholder": "0-359.99",
                 "callback_name": "set_rotation_target",
             },
-            {"type": "label", "text": ""},
-            {"type": "label", "text": "=== Web API ==="},
-            {"type": "label", "text": f"Port: {args.port}"},
-            {"type": "label", "text": "POST /setup_obstacle"},
-            {"type": "label", "text": "POST /goto"},
-            {"type": "label", "text": "POST /follow_path"},
-            {"type": "label", "text": "GET /status"},
-            {"type": "label", "text": ""},
-            {"type": "label", "text": "=== Keyboard ==="},
-            {"type": "label", "text": "  C: Clear task"},
-            {"type": "label", "text": "  Space: Stop"},
-            {"type": "label", "text": "  Escape: Quit"},
         ],
     }
     gui = MVPWindow(gui_config, ws_config)

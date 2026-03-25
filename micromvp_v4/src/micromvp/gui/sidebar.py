@@ -290,16 +290,16 @@ class Sidebar(QWidget):
         splitter.addWidget(self._control_panel)
         splitter.addWidget(self._car_inspector)
 
-        # 可选：设初始比例（上大下小）
+        # Default to roughly 30% controls / 70% inspector.
         splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(1, 7)
+        splitter.setSizes([240, 560])
 
         splitter.setCollapsible(0, False)
         splitter.setCollapsible(1, False)
 
-        # 可选：允许 inspector 拉得更大
-        # 重要：不要再 setMaximumHeight(350) 这种上限
-        self._control_panel.setMinimumHeight(200)
+        # Keep the control area compact so the inspector gets most of the sidebar.
+        self._control_panel.setMinimumHeight(100)
         self._car_inspector.setMinimumHeight(200)
 
         layout.addWidget(splitter)
