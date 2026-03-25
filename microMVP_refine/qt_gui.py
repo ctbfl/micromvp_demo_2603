@@ -31,6 +31,7 @@ BASE_DIR = os.path.dirname(__file__)
 PATTERNS_DIR = os.path.join(BASE_DIR, "patterns")
 ALGORITHMS_DIR = os.path.join(BASE_DIR, "algorithms")
 IMAGES_DIR = os.path.join(BASE_DIR, "images")
+SHOW_PATH_PLANNING_UI = False
 
 _vision_proc = None
 
@@ -263,9 +264,6 @@ class MainWindow(QMainWindow):
         btn_pattern.clicked.connect(self.B_pattern)
         left.addWidget(btn_pattern)
 
-        # -------- Algorithm UI --------
-        left.addSpacing(12)
-        left.addWidget(QLabel("Path Planning:"))
         self.sel_alg = QComboBox()
         alg_files = [f for f in listdir(ALGORITHMS_DIR) if isfile(join(ALGORITHMS_DIR, f))]
         ALLOWED_ALGS = {"mrpp_b.py", "rvo2.py"}
@@ -273,11 +271,16 @@ class MainWindow(QMainWindow):
             if f in ALLOWED_ALGS:
                 self.sel_alg.addItem(f.split(".")[0], f)
 
-        left.addWidget(self.sel_alg)
-
         btn_plan = QPushButton("Run ALG")
         btn_plan.clicked.connect(self.B_plan)
-        left.addWidget(btn_plan)
+
+        # -------- Algorithm UI --------
+        # Keep the controls wired up, but hide them from the main UI by default.
+        if SHOW_PATH_PLANNING_UI:
+            left.addSpacing(12)
+            left.addWidget(QLabel("Path Planning:"))
+            left.addWidget(self.sel_alg)
+            left.addWidget(btn_plan)
 
         # -------- Test button --------
         left.addSpacing(12)
