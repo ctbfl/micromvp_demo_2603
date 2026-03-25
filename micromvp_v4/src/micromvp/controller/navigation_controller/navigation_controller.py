@@ -59,6 +59,14 @@ def _wrap_to_pi(rad: float) -> float:
     return rad
 
 
+def _normalize_angle_2pi(rad: float) -> float:
+    while rad < 0.0:
+        rad += 2.0 * math.pi
+    while rad >= 2.0 * math.pi:
+        rad -= 2.0 * math.pi
+    return rad
+
+
 def _project_point_to_segment(p: Point, a: Point, b: Point) -> Tuple[Point, float]:
     ax, ay = a
     bx, by = b
@@ -106,8 +114,8 @@ class NavigationController(Controller):
     # -------- Rotation parameters --------
     ROTATION_TOLERANCE_DEG = 2.5    # within +-2.5 deg
     ROTATION_STABLE_TIME = 0.5      # seconds in tolerance to finish
-    ROTATION_SPEED_MAX = 0.25
-    ROTATION_SPEED_MIN = 0.15
+    ROTATION_SPEED_MAX = 0.22
+    ROTATION_SPEED_MIN = 0.12
 
     def __init__(
         self,
@@ -439,15 +447,22 @@ class NavigationController(Controller):
         abs_error = abs(error)
         if abs_error > 45.0:
             speed = self.ROTATION_SPEED_MAX
-        elif abs_error > 15.0:
-            t = (abs_error - 15.0) / 30.0
-            speed = self.ROTATION_SPEED_MIN + t * (self.ROTATION_SPEED_MAX - self.ROTATION_SPEED_MIN)
         else:
-            speed = self.ROTATION_SPEED_MIN
+            # In the final approach, keep reducing speed with error instead of
+            # holding a large constant minimum; that constant floor was causing
+            # overshoot and direction flipping near the target.
+            t = abs_error / 45.0
+            speed = self.ROTATION_SPEED_MIN + t * (self.ROTATION_SPEED_MAX - self.ROTATION_SPEED_MIN)
+
+        speed = _clamp(speed, self.ROTATION_SPEED_MIN, self.ROTATION_SPEED_MAX)
 
         if error > 0:
-            return Action(left_speed=-speed, right_speed=speed)
-        return Action(left_speed=speed, right_speed=-speed)
+            left_speed, right_speed = -speed, speed
+        else:
+            left_speed, right_speed = speed, -speed
+
+        left_speed, right_speed = self._enforce_deadband_scale(left_speed, right_speed)
+        return Action(left_speed=left_speed, right_speed=right_speed)
 
     def _enforce_deadband_scale(self, vl: float, vr: float) -> Tuple[float, float]:
         db = self._wheel_deadband
@@ -478,8 +493,23 @@ class NavigationController(Controller):
 
 
     # ---------------------------
-    # Path control (Pure Pursuit + CTE-PD)
+    # Path control (refine-style direct geometry)
     # ---------------------------
+
+    def _prune_close_points(self, robot_x: float, robot_y: float) -> None:
+        wheel_base = self._ws_config.wheel_base
+        while self._path:
+            c = 1.5
+            if len(self._path) < 10:
+                c = len(self._path) / 10.0 * 1.5
+            c = max(c, 0.75)
+            if math.hypot(robot_x - self._path[0][0], robot_y - self._path[0][1]) <= wheel_base * c:
+                self._path.pop(0)
+                if self._path_s:
+                    self._build_prefix_s()
+                self._path_index = 0
+                continue
+            break
 
     def _calculate_path_action(self) -> Action:
         if not self._path:
@@ -494,6 +524,13 @@ class NavigationController(Controller):
         self.car_size = max(self._ws_config.car_width, self._ws_config.car_height)
         wheel_base = self._ws_config.wheel_base
 
+        self._prune_close_points(robot_x, robot_y)
+        if not self._path:
+            self._nav_state = NavigationState.FINISHED_PATH
+            self._car_state.status_label = "FINISHED"
+            self._car_state.metadata.pop("target_point", None)
+            return Action.stop()
+
         final_point = self._path[-1]
         dist_to_goal = math.hypot(robot_x - final_point[0], robot_y - final_point[1])
         if dist_to_goal < self._goal_tolerance:
@@ -502,146 +539,63 @@ class NavigationController(Controller):
             self._car_state.metadata.pop("target_point", None)
             return Action.stop()
 
-        target_point = self._find_target_point(robot_x, robot_y)
-        if target_point is None:
-            target_point = final_point
+        target_point = self._path[0]
+        vx = target_point[0] - robot_x
+        vy = target_point[1] - robot_y
+        dist_to_target = math.hypot(vx, vy)
 
-        ref_point, theta_ref_rad, cte_raw, seg_idx = self._find_closest_reference((robot_x, robot_y))
-        self._path_index = max(self._path_index, seg_idx)
+        theta_rad = _normalize_angle_2pi(math.radians(robot_theta))
+        direction = _normalize_angle_2pi(math.atan2(vy, vx))
+        heading_error_rad = _wrap_to_pi(direction - theta_rad)
+        heading_error_deg = math.degrees(heading_error_rad)
 
-        curvature_pp, heading_error_rad, dist_to_target = self._pure_pursuit_curvature(
-            robot_x, robot_y, robot_theta, target_point
-        )
+        base_speed = self._max_speed / 2.0
+        spin_factor = 1.99
 
-        heading_deg = abs(math.degrees(heading_error_rad))
+        # If target lies behind the robot, rotate in place first.
+        if abs(heading_error_rad) > (math.pi / 2.0):
+            if heading_error_rad > 0:
+                left_speed = -spin_factor * base_speed
+                right_speed = spin_factor * base_speed
+            else:
+                left_speed = spin_factor * base_speed
+                right_speed = -spin_factor * base_speed
 
-        # ALIGN hysteresis, when angle difference is too much, rotate in place
-        if self._align_active:
-            if heading_deg <= self._align_exit_deg:
-                self._align_active = False
-        else:
-            if heading_deg >= self._align_enter_deg:
-                self._align_active = True
-
-        if self._align_active:
-            # 原地转：用 heading_error 的符号决定方向
-            # 用 max_speed 来缩放一个角速度（你也可以改成常量）
-            w = 0.6 * self._max_speed
-            left_speed = -w if heading_error_rad > 0 else w
-            right_speed = w if heading_error_rad > 0 else -w
-
-            # deadband缩放（你的规则）
+            left_speed = _clamp(left_speed, -1.0, 1.0)
+            right_speed = _clamp(right_speed, -1.0, 1.0)
             left_speed, right_speed = self._enforce_deadband_scale(left_speed, right_speed)
 
-            self._car_state.metadata["mode"] = "ALIGN"
-            self._car_state.metadata["heading_error_deg"] = math.degrees(heading_error_rad)
-            self._car_state.metadata["target_point"] = target_point
-            self._car_state.status_label = "FOLLOWING"
-            self._nav_state = NavigationState.FOLLOWING
-            return Action(
-                left_speed=_clamp(left_speed, -1.0, 1.0),
-                right_speed=_clamp(right_speed, -1.0, 1.0),
-            )
-
-        # normal PD following
-        # PD gating and scaling (car_size-based)
-        dist_to_path = abs(cte_raw)
-
-        cte_pd_enable_dist = 2.5 * self.car_size
-        cte_clip = 1.0 * self.car_size
-        cte_deadband = 0.10 * self.car_size
-
-        curv_pd_max = 2.0 / max(self.car_size, 1e-9)
-        curvature_max = 3.5 / max(self.car_size, 1e-9)
-
-        rotate_in_place_rad = math.radians(110.0)
-
-        e01 = abs(heading_error_rad) / math.pi  # 0..1
-        turn_factor = 1.0 - 0.8 * e01           # 你可以调0.8这个斜率
-        turn_factor = _clamp(turn_factor, self._min_turn_factor, 1.0)
-        base_speed = self._max_speed * turn_factor
-
-        use_pd = dist_to_path <= cte_pd_enable_dist
-
-        cte_used = cte_raw
-        if abs(cte_used) < cte_deadband:
-            cte_used = 0.0
-        cte_used = _clamp(cte_used, -cte_clip, cte_clip)
-
-        now_t = self._prev_timestamp
-        if (not use_pd) or (now_t is None):
-            self._prev_cte = None
-            self._prev_cte_time = None
-            self._cte_dot_filt = 0.0
-            cte_dot_filt = 0.0
-            cte_pd_curv = 0.0
-        else:
-            if self._prev_cte is None or self._prev_cte_time is None:
-                cte_dot = 0.0
-            else:
-                dt = now_t - self._prev_cte_time
-                cte_dot = (cte_used - self._prev_cte) / dt if dt > 1e-6 else 0.0
-
-            self._cte_dot_filt = (1.0 - self._cte_dot_alpha) * self._cte_dot_filt + self._cte_dot_alpha * cte_dot
-            cte_dot_filt = self._cte_dot_filt
-
-            self._prev_cte = cte_used
-            self._prev_cte_time = now_t
-
-            kp = 1.2
-            kd = 0.35
-
-            cte_n = cte_used / max(self.car_size, 1e-9)
-            cte_dot_n = cte_dot_filt / max(self.car_size, 1e-9)
-
-            cte_pd_curv = (kp * cte_n + kd * cte_dot_n) / max(self.car_size, 1e-9)
-            cte_pd_curv = _clamp(cte_pd_curv, -curv_pd_max, curv_pd_max)
-
-        curvature_cmd = curvature_pp + cte_pd_curv
-        curvature_cmd = _clamp(curvature_cmd, -curvature_max, curvature_max)
-
-        curv_slow = _clamp(1.0 - 0.65 * (abs(curvature_cmd) / max(curvature_max, 1e-9)), 0.35, 1.0)
-        base_speed *= curv_slow
-
-        # Acquire mode: far from path and facing away => rotate in place a bit
-        if (not use_pd) and (abs(heading_error_rad) > rotate_in_place_rad):
-            w = 0.6 * self._max_speed
-            left_speed = -w if heading_error_rad > 0 else w
-            right_speed = w if heading_error_rad > 0 else -w
-
             self._car_state.metadata["mode"] = "ROTATE_IN_PLACE"
-            self._car_state.metadata["pd_enabled"] = False
-            self._car_state.metadata["cte"] = cte_raw
-            self._car_state.metadata["cte_used"] = cte_used
-            self._car_state.metadata["cte_dot_filt"] = 0.0
-            self._car_state.metadata["curvature_pp"] = curvature_pp
-            self._car_state.metadata["curvature_cmd"] = 0.0
-            self._car_state.metadata["heading_error_deg"] = math.degrees(heading_error_rad)
-            self._car_state.metadata["theta_ref_deg"] = math.degrees(theta_ref_rad)
-            self._car_state.metadata["ref_point"] = ref_point
-            self._car_state.metadata["dist_to_target"] = dist_to_target
-            self._car_state.metadata["goal_tol"] = self._goal_tolerance
-            self._car_state.metadata["no_skip_ratio"] = self._no_skip_ratio
-            self._car_state.metadata["max_point_gap_ratio"] = self._max_point_gap_ratio
-            self._car_state.metadata["cte_pd_enable_dist"] = cte_pd_enable_dist
-
+            self._car_state.metadata["heading_error_deg"] = heading_error_deg
             self._car_state.metadata["target_point"] = target_point
-            self._car_state.metadata["path_index"] = self._path_index
+            self._car_state.metadata["dist_to_target"] = dist_to_target
             self._car_state.status_label = "FOLLOWING"
             self._nav_state = NavigationState.FOLLOWING
+            return Action(left_speed=left_speed, right_speed=right_speed)
 
-            return Action(
-                left_speed=_clamp(left_speed, -1.0, 1.0),
-                right_speed=_clamp(right_speed, -1.0, 1.0),
-            )
-
-        diff = curvature_cmd * wheel_base / 2.0
-        left_speed = base_speed * (1.0 - diff)
-        right_speed = base_speed * (1.0 + diff)
+        if abs(math.sin(heading_error_rad)) < 1e-6:
+            left_speed = base_speed
+            right_speed = base_speed
+            radius = float("inf")
+        else:
+            radius = (dist_to_target / 2.0) / math.sin(heading_error_rad)
+            if abs(radius) < 1e-6:
+                if heading_error_rad > 0:
+                    left_speed = -base_speed
+                    right_speed = base_speed
+                else:
+                    left_speed = base_speed
+                    right_speed = -base_speed
+            elif radius < (wheel_base / 2.0):
+                left_speed = base_speed * (-(wheel_base / 2.0 - radius) / radius)
+                right_speed = base_speed * ((radius + wheel_base / 2.0) / radius)
+            else:
+                left_speed = base_speed * ((radius - wheel_base / 2.0) / radius)
+                right_speed = base_speed * ((radius + wheel_base / 2.0) / radius)
 
         max_wheel = max(abs(left_speed), abs(right_speed))
-        if max_wheel > self._max_speed:
-            scale = self._max_speed / max_wheel
+        if max_wheel > 1.0:
+            scale = 1.0 / max_wheel
             left_speed *= scale
             right_speed *= scale
 
@@ -651,26 +605,15 @@ class NavigationController(Controller):
         right_speed = _clamp(right_speed, -1.0, 1.0)
 
         # Metadata
-        self._car_state.metadata["mode"] = "TRACK" if use_pd else "ACQUIRE"
-        self._car_state.metadata["pd_enabled"] = use_pd
-        self._car_state.metadata["cte"] = cte_raw
-        self._car_state.metadata["cte_used"] = cte_used
-        self._car_state.metadata["cte_dot_filt"] = cte_dot_filt if use_pd else 0.0
-        self._car_state.metadata["curvature_pp"] = curvature_pp
-        self._car_state.metadata["curvature_cmd"] = curvature_cmd
-        self._car_state.metadata["heading_error_deg"] = math.degrees(heading_error_rad)
-        self._car_state.metadata["theta_ref_deg"] = math.degrees(theta_ref_rad)
-        self._car_state.metadata["ref_point"] = ref_point
+        self._car_state.metadata["mode"] = "TRACK"
+        self._car_state.metadata["heading_error_deg"] = heading_error_deg
         self._car_state.metadata["dist_to_target"] = dist_to_target
         self._car_state.metadata["goal_tol"] = self._goal_tolerance
-        self._car_state.metadata["cte_pd_enable_dist"] = cte_pd_enable_dist
-        self._car_state.metadata["curvature_max"] = curvature_max
-        self._car_state.metadata["curv_pd_max"] = curv_pd_max
-        self._car_state.metadata["no_skip_ratio"] = self._no_skip_ratio
-        self._car_state.metadata["max_point_gap_ratio"] = self._max_point_gap_ratio
+        self._car_state.metadata["turn_radius"] = radius
+        self._car_state.metadata["base_speed_cmd"] = base_speed
 
         self._car_state.metadata["target_point"] = target_point
-        self._car_state.metadata["path_index"] = self._path_index
+        self._car_state.metadata["path_index"] = 0
 
         self._car_state.status_label = "FOLLOWING"
         self._nav_state = NavigationState.FOLLOWING
@@ -708,7 +651,7 @@ class NavigationController(Controller):
             dist = math.hypot(robot_x - px, robot_y - py)
             if dist >= self._lookahead_distance:
                 self._path_index = i
-                return (px, py)
+                return self._path[i]
 
         return self._path[min(imax, len(self._path) - 1)]
 

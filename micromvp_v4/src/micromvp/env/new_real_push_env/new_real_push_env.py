@@ -135,6 +135,8 @@ class NewRealPushEnv(Environment):
             car_height=config.car_height,
             offset_w=config.offset_w,
             offset_h=config.offset_h,
+            marker_offset_w=config.marker_center_to_wheel_center_offset_cm[0],
+            marker_offset_h=config.marker_center_to_wheel_center_offset_cm[1],
             wheel_base=config.wheel_base,
             max_wheel_speed=config.max_wheel_speed,
             frequency=config.frequency,

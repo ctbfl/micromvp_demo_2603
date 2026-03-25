@@ -75,17 +75,17 @@ class CarGraphicsItem(QGraphicsObject):
         super().__init__(parent)
         self.car_id = car_id
 
-        # logical (meters)
+        # logical workspace units
         self._car_width_m = float(car_width_m)
         self._car_height_m = float(car_height_m)
-        self._offset_w_m = float(offset_w_m)
-        self._offset_h_m = float(offset_h_m)
+        self._origin_w_m = float(offset_w_m)
+        self._origin_h_m = float(offset_h_m)
 
         # pixel (updated in update_visuals)
         self._w_px = 1.0
         self._h_px = 1.0
-        self._off_w_px = 0.0
-        self._off_h_px = 0.0
+        self._origin_w_px = 0.0
+        self._origin_h_px = 0.0
 
         # manual hit rect/path (pixel-local)
         self._hit_rect = QRectF(-0.5, -0.5, 1.0, 1.0)
@@ -143,8 +143,8 @@ class CarGraphicsItem(QGraphicsObject):
         # compute pixel dimensions
         w_px = self._car_width_m * pixels_per_meter
         h_px = self._car_height_m * pixels_per_meter
-        off_w_px = self._offset_w_m * pixels_per_meter
-        off_h_px = self._offset_h_m * pixels_per_meter
+        origin_w_px = self._origin_w_m * pixels_per_meter
+        origin_h_px = self._origin_h_m * pixels_per_meter
 
         # avoid degenerate sizes
         w_px = max(1.0, float(w_px))
@@ -154,22 +154,24 @@ class CarGraphicsItem(QGraphicsObject):
 
         self._w_px = w_px
         self._h_px = h_px
-        self._off_w_px = float(off_w_px)
-        self._off_h_px = float(off_h_px)
+        self._origin_w_px = float(origin_w_px)
+        self._origin_h_px = float(origin_h_px)
 
         # update hit rect/path in LOCAL PIXELS
         # Local coords are screen-pixel local (X right, Y down), and the item
-        # origin is the *wheel-axle center* (workspace x,y).
+        # origin is the marker center (workspace x,y).
         #
         # WorkspaceConfig.offset_w/offset_h are defined in the car body frame
         # when the car faces +Y (up): axle position relative to body bottom-left.
+        # The canvas now uses marker-center poses, so caller passes the marker
+        # position in the same body frame as origin_w/origin_h.
         # For a +Y facing car, the body's bottom is +Y in screen (down), and the
         # body's top is -Y in screen (up). Therefore:
-        # - left  = -offset_w
-        # - top   = -(car_height - offset_h)
+        # - left  = -origin_w
+        # - top   = -(car_height - origin_h)
         self._hit_rect = QRectF(
-            -self._off_w_px,
-            -(self._h_px - self._off_h_px),
+            -self._origin_w_px,
+            -(self._h_px - self._origin_h_px),
             self._w_px,
             self._h_px,
         )
@@ -181,10 +183,10 @@ class CarGraphicsItem(QGraphicsObject):
         img_scale = self._w_px / float(pm_w)
         self._pixmap_item.setTransform(QTransform.fromScale(img_scale, img_scale), False)
         # Place the pixmap so its visual center aligns with the car body's center,
-        # while the item origin stays at the axle (wheel center).
+        # while the item origin stays at the marker center.
         self._pixmap_item.setPos(
-            (self._w_px / 2.0) - self._off_w_px,
-            -((self._h_px / 2.0) - self._off_h_px),
+            (self._w_px / 2.0) - self._origin_w_px,
+            -((self._h_px / 2.0) - self._origin_h_px),
         )
         self._pixmap_item.setZValue(0)
 
@@ -413,8 +415,8 @@ class MVPCanvas(QGraphicsView):
                     car_id=cid,
                     car_width_m=self._ws_config.car_width,
                     car_height_m=self._ws_config.car_height,
-                    offset_w_m=self._ws_config.offset_w,
-                    offset_h_m=self._ws_config.offset_h,
+                    offset_w_m=self._ws_config.offset_w - self._ws_config.marker_offset_w,
+                    offset_h_m=self._ws_config.offset_h - self._ws_config.marker_offset_h,
                     car_pixmap=self._car_pixmap
                 )
                 self._scene.addItem(item)

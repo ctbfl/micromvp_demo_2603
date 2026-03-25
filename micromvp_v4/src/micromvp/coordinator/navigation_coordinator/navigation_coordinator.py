@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from typing import Dict, List, Any, Optional, Tuple
 from functools import partial
@@ -139,15 +140,17 @@ class NavigationCoordinator(Coordinator):
         self._pending_goto_theta: Optional[float] = None  # Final theta for goto command
         self._pending_path_lock = threading.Lock()
 
+        # Transient GUI feedback for planning failure.
+        self._planning_failure_point: Optional[Point] = None
+        self._planning_failure_until: float = 0.0
+        self._planning_failure_lock = threading.Lock()
+
         # Minimum distance to trigger pre-rotation (skip if already very close to path start)
         self._pre_rotation_min_distance = max(ws_config.car_width, ws_config.car_height) * 0.5
 
         # Path interpolation settings
         # Maximum distance between consecutive path points (smaller = denser path)
         self._max_point_spacing = max(ws_config.car_width, ws_config.car_height) * 0.1
-        # Encode RVG "rotate in place" states as short heading markers so the
-        # downstream point-following controller keeps the planned orientation.
-        self._heading_marker_length = max(ws_config.car_width, ws_config.car_height) * 0.25
 
         # Start web server
         self._start_webserver()
@@ -186,6 +189,33 @@ class NavigationCoordinator(Coordinator):
             (planner_front_extent, -right_extent),
             (planner_front_extent, left_extent),
         ]
+
+    def _marker_to_wheel_offset_xy(self, theta_deg: float) -> Point:
+        dx = self._ws_config.marker_offset_w
+        dy = self._ws_config.marker_offset_h
+        theta = math.radians(theta_deg)
+        forward = (math.cos(theta), math.sin(theta))
+        right = (math.sin(theta), -math.cos(theta))
+        return (
+            right[0] * dx + forward[0] * dy,
+            right[1] * dx + forward[1] * dy,
+        )
+
+    def _marker_pose_to_wheel_pose(
+        self,
+        pose: Tuple[float, float, float],
+    ) -> Tuple[float, float, float]:
+        x, y, theta_deg = pose
+        off_x, off_y = self._marker_to_wheel_offset_xy(theta_deg)
+        return x + off_x, y + off_y, theta_deg
+
+    def _wheel_pose_to_marker_point(
+        self,
+        pose: Tuple[float, float, float],
+    ) -> Point:
+        x, y, theta_deg = pose
+        off_x, off_y = self._marker_to_wheel_offset_xy(theta_deg)
+        return x - off_x, y - off_y
 
     # -------------------------------------------------------------------------
     # Web Server Implementation
@@ -268,7 +298,8 @@ class NavigationCoordinator(Coordinator):
             all_obstacles
         )
 
-        if path is None:
+        if path is None or len(path) < 2:
+            self._show_planning_failure((x, y))
             return {"status": "error", "message": "Path planning failed"}
 
         # Set external command
@@ -338,8 +369,8 @@ class NavigationCoordinator(Coordinator):
         try:
             from rvg import vertex, polygon, rvg
         except ImportError:
-            print("[NavigationCoordinator] RVG not available, using direct path")
-            return [start[:2], goal[:2]]
+            print("[NavigationCoordinator] RVG not available.")
+            return None
 
         TWO_PI = 2.0 * math.pi
 
@@ -377,88 +408,71 @@ class NavigationCoordinator(Coordinator):
             )
             solver.setWeight(euclideanWeight=1.0, rotationalWeight=0.1)
 
+            # RVG still plans on the wheel-center pose; convert external
+            # marker-center start/goal poses into wheel-center poses first.
+            start_wheel = self._marker_pose_to_wheel_pose(start)
+            goal_wheel = self._marker_pose_to_wheel_pose(goal)
+
             # --- start / goal vertices with actual heading ---
-            start_theta = math.radians(start[2]) % TWO_PI
-            goal_theta = math.radians(goal[2]) % TWO_PI
-            start_v = vertex(start[0], start[1], 0.0, TWO_PI, start_theta)
-            goal_v = vertex(goal[0], goal[1], 0.0, TWO_PI, goal_theta)
+            start_theta = math.radians(start_wheel[2]) % TWO_PI
+            goal_theta = math.radians(goal_wheel[2]) % TWO_PI
+            start_v = vertex(start_wheel[0], start_wheel[1], 0.0, TWO_PI, start_theta)
+            goal_v = vertex(goal_wheel[0], goal_wheel[1], 0.0, TWO_PI, goal_theta)
 
             # Pre-check legality to avoid C++ runtime_error
             layers = solver.getLayers()
             if layers:
                 layer = layers[0]
                 if not layer.legalConfig(start_v):
-                    print(f"[NavigationCoordinator] Start ({start[0]:.1f}, {start[1]:.1f}) "
-                          "illegal (too close to obstacle/border), using direct path")
-                    return [start[:2], goal[:2]]
+                    print(f"[NavigationCoordinator] Start ({start_wheel[0]:.1f}, {start_wheel[1]:.1f}) "
+                          "illegal (too close to obstacle/border).")
+                    return None
                 if not layer.legalConfig(goal_v):
-                    print(f"[NavigationCoordinator] Goal ({goal[0]:.1f}, {goal[1]:.1f}) "
-                          "illegal (too close to obstacle/border), using direct path")
-                    return [start[:2], goal[:2]]
+                    print(f"[NavigationCoordinator] Goal ({goal_wheel[0]:.1f}, {goal_wheel[1]:.1f}) "
+                          "illegal (too close to obstacle/border).")
+                    return None
 
             # --- shortest path ---
             path_result = solver.shortestPath(start_v, goal_v)
 
             if path_result is None or len(path_result) == 0:
-                return [start[:2], goal[:2]]
+                return None
 
             path = self._convert_rvg_path(path_result)
 
-            return path if len(path) >= 2 else [start[:2], goal[:2]]
+            return path if len(path) >= 2 else None
 
         except Exception as e:
             print(f"[NavigationCoordinator] Path planning error: {e}")
-            return [start[:2], goal[:2]]
+            return None
+
+    def _show_planning_failure(self, point: Point, duration_sec: float = 1.0) -> None:
+        with self._planning_failure_lock:
+            self._planning_failure_point = point
+            self._planning_failure_until = time.time() + duration_sec
 
     def _convert_rvg_path(self, path_result: List[Any]) -> List[Point]:
         """
-        Convert RVG configuration states into a point path.
+        Convert RVG wheel-center states into a marker-center point path.
 
-        RVG can emit repeated (x, y) positions with different theta values to
-        represent in-place rotations. The downstream controller only follows
-        points, so dropping those states loses critical orientation
-        information. We encode them as short heading markers instead.
+        RVG states include explicit in-place rotations at fixed wheel-center
+        coordinates. Those rotations still move the marker center, so we must
+        keep the theta information and map every configuration state through
+        the marker offset instead of collapsing rotations into heading markers.
         """
         path: List[Point] = []
-        prev_xy: Optional[Point] = None
-        prev_theta: Optional[float] = None
-        count = len(path_result)
-
-        for idx, v in enumerate(path_result):
-            xy = (v.getX(), v.getY())
-            theta = v.getTheta()
-
-            if prev_xy is None:
-                path.append(xy)
-                prev_xy = xy
-                prev_theta = theta
-                continue
-
-            same_xy = (
-                abs(xy[0] - prev_xy[0]) <= 1e-6
-                and abs(xy[1] - prev_xy[1]) <= 1e-6
+        for v in path_result:
+            marker_xy = self._wheel_pose_to_marker_point(
+                (v.getX(), v.getY(), math.degrees(v.getTheta()))
             )
-
-            if same_xy:
-                dtheta = (theta - (prev_theta or 0.0) + math.pi) % (2.0 * math.pi) - math.pi
-                is_terminal_rotation = idx == (count - 1)
-                if abs(dtheta) > math.radians(1.0) and not is_terminal_rotation:
-                    marker = (
-                        xy[0] + self._heading_marker_length * math.cos(theta),
-                        xy[1] + self._heading_marker_length * math.sin(theta),
-                    )
-                    if (
-                        abs(marker[0] - path[-1][0]) > 1e-6
-                        or abs(marker[1] - path[-1][1]) > 1e-6
-                    ):
-                        path.append(marker)
-                prev_theta = theta
+            if not path:
+                path.append(marker_xy)
                 continue
-
-            if abs(xy[0] - path[-1][0]) > 1e-6 or abs(xy[1] - path[-1][1]) > 1e-6:
-                path.append(xy)
-            prev_xy = xy
-            prev_theta = theta
+            if (
+                abs(marker_xy[0] - path[-1][0]) > 1e-6
+                or abs(marker_xy[1] - path[-1][1]) > 1e-6
+            ):
+                path.append(marker_xy)
 
         return path
 
@@ -534,9 +548,9 @@ class NavigationCoordinator(Coordinator):
         Args:
             speed: New speed value [0, 1]
         """
-        controller = self._get_active_controller()
-        if controller is not None and hasattr(controller, "set_speed"):
-            controller.set_speed(speed)
+        for controller in self._controllers.values():
+            if hasattr(controller, "set_speed"):
+                controller.set_speed(speed)
 
     def on_rotation_input(self, input_text: str) -> None:
         """
@@ -618,8 +632,9 @@ class NavigationCoordinator(Coordinator):
         )
 
         if path is None or len(path) < 2:
-            # Planning failed or trivial path, go direct
-            path = [(current_x, current_y), (x, y)]
+            self._show_planning_failure((x, y))
+            self._set_display_path(None)
+            return
 
         # Set display path (show the original critical points path)
         self._set_display_path(path)
@@ -720,6 +735,18 @@ class NavigationCoordinator(Coordinator):
         with self._display_path_lock:
             self._display_path = path
 
+    def _set_controller_preview_path(
+        self,
+        controller: NavigationController,
+        path: Optional[List[Point]],
+    ) -> None:
+        if path and len(path) >= 2:
+            controller._car_state.metadata["path"] = list(path)
+            controller._car_state.metadata["path_index"] = 0
+        else:
+            controller._car_state.metadata.pop("path", None)
+            controller._car_state.metadata.pop("path_index", None)
+
     def _start_path_with_pre_rotation(
         self,
         path: List[Point],
@@ -800,12 +827,14 @@ class NavigationCoordinator(Coordinator):
             return False
 
         # Store pending path for after rotation completes
+        dense_path = self._interpolate_path(path)
         with self._pending_path_lock:
-            self._pending_path = path
+            self._pending_path = dense_path
             self._pending_goto_theta = goto_theta
 
         # Start rotation toward first waypoint
         controller.rotate_to(target_angle)
+        self._set_controller_preview_path(controller, dense_path)
         return True
 
     def _check_pending_path_transition(self, controller: NavigationController) -> None:
@@ -833,8 +862,7 @@ class NavigationCoordinator(Coordinator):
 
                 # Cancel rotation state and start path with interpolated dense path
                 controller.cancel_rotation()
-                dense_path = self._interpolate_path(path)
-                controller.set_path(dense_path)
+                controller.set_path(path)
                 if goto_theta is not None:
                     controller._car_state.metadata["goto_target_theta"] = goto_theta
 
@@ -892,6 +920,8 @@ class NavigationCoordinator(Coordinator):
                         # Start rotation to final orientation
                         controller._car_state.metadata.pop("goto_target_theta", None)
                         controller.rotate_to(target_theta)
+                    else:
+                        controller.clear_path()
 
                 # Clear display path when task completes
                 if (controller._nav_state in (NavigationState.IDLE,
@@ -950,73 +980,84 @@ class NavigationCoordinator(Coordinator):
                     "width": 2,
                 })
 
-        # Draw current path
-        with self._display_path_lock:
-            display_path = self._display_path
+        with self._planning_failure_lock:
+            failure_point = self._planning_failure_point
+            failure_until = self._planning_failure_until
 
-        if display_path and len(display_path) >= 2:
+        if failure_point is not None and time.time() < failure_until:
+            size = max(self._ws_config.car_width, self._ws_config.car_height) * 0.45
+            fx, fy = failure_point
             drawings.append({
-                "uuid": "navigation_path",
-                "type": "path",
-                "points": display_path,
-                "color": "#00FF00",
-                "width": 2,
+                "uuid": "planning_failure_line_1",
+                "type": "line",
+                "start": (fx - size, fy - size),
+                "end": (fx + size, fy + size),
+                "color": "#FF2222",
+                "width": 3,
             })
+            drawings.append({
+                "uuid": "planning_failure_line_2",
+                "type": "line",
+                "start": (fx - size, fy + size),
+                "end": (fx + size, fy - size),
+                "color": "#FF2222",
+                "width": 3,
+            })
+        elif failure_point is not None:
+            with self._planning_failure_lock:
+                self._planning_failure_point = None
+                self._planning_failure_until = 0.0
 
-        # Draw target point from controller
-        if self._active_robot_id is not None:
-            controller = self._controllers.get(self._active_robot_id)
-            if controller is not None and isinstance(controller, NavigationController):
-                state = controller.car_state
+        # Draw per-robot paths and active target hints.
+        for robot_id, controller in self._controllers.items():
+            if not isinstance(controller, NavigationController):
+                continue
+            state = controller.car_state
+            path = state.metadata.get("path")
+            if path and len(path) >= 2:
+                drawings.append({
+                    "uuid": f"path_{robot_id}",
+                    "type": "path",
+                    "points": path,
+                    "color": "#00FF00" if robot_id == self._active_robot_id else "#8A8A8A",
+                    "width": 2,
+                })
 
-                # Draw path from controller metadata
-                path = state.metadata.get("path")
-                if path and len(path) >= 2 and display_path is None:
-                    drawings.append({
-                        "uuid": f"path_{self._active_robot_id}",
-                        "type": "path",
-                        "points": path,
-                        "color": "#00FF00",
-                        "width": 2,
-                    })
+            if robot_id != self._active_robot_id:
+                continue
 
-                # Draw target point
-                target = state.metadata.get("target_point")
-                if target and state.status_label == "FOLLOWING":
-                    drawings.append({
-                        "uuid": f"target_{self._active_robot_id}",
-                        "type": "point",
-                        "position": target,
-                        "radius": 5,
-                        "color": "#FF0000",
-                    })
+            target = state.metadata.get("target_point")
+            if target and state.status_label == "FOLLOWING":
+                drawings.append({
+                    "uuid": f"target_{robot_id}",
+                    "type": "point",
+                    "position": target,
+                    "radius": 5,
+                    "color": "#FF0000",
+                })
+                drawings.append({
+                    "uuid": f"target_line_{robot_id}",
+                    "type": "line",
+                    "start": (state.x, state.y),
+                    "end": target,
+                    "color": "#FF000080",
+                    "width": 1,
+                })
 
-                    # Draw line from robot to target
-                    drawings.append({
-                        "uuid": f"target_line_{self._active_robot_id}",
-                        "type": "line",
-                        "start": (state.x, state.y),
-                        "end": target,
-                        "color": "#FF000080",
-                        "width": 1,
-                    })
-
-                # Draw rotation target indicator
-                target_theta = state.metadata.get("target_theta")
-                if target_theta is not None:
-                    # Draw a line showing target direction
-                    length = max(self._ws_config.car_width, self._ws_config.car_height) * 1.5
-                    rad = math.radians(target_theta)
-                    end_x = state.x + length * math.cos(rad)
-                    end_y = state.y + length * math.sin(rad)
-                    drawings.append({
-                        "uuid": f"rotation_target_{self._active_robot_id}",
-                        "type": "line",
-                        "start": (state.x, state.y),
-                        "end": (end_x, end_y),
-                        "color": "#0088FF",
-                        "width": 2,
-                    })
+            target_theta = state.metadata.get("target_theta")
+            if target_theta is not None:
+                length = max(self._ws_config.car_width, self._ws_config.car_height) * 1.5
+                rad = math.radians(target_theta)
+                end_x = state.x + length * math.cos(rad)
+                end_y = state.y + length * math.sin(rad)
+                drawings.append({
+                    "uuid": f"rotation_target_{robot_id}",
+                    "type": "line",
+                    "start": (state.x, state.y),
+                    "end": (end_x, end_y),
+                    "color": "#0088FF",
+                    "width": 2,
+                })
 
         # Draw web API obstacles (orange)
         with self._obstacles_lock:

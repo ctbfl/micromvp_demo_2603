@@ -65,6 +65,12 @@ class WorkspaceConfig:
     # 6. Number of robots/cars in this workspace
     car_id_list: list
 
+    # 7. 当小车朝向 Y 轴正方向时，两轮轴心点相对于 marker 中心点的坐标
+    # 外部系统统一使用 marker 中心作为机器人位姿代表；
+    # controller 可用该偏移恢复轮轴中心做运动学计算。
+    marker_offset_w: float = 0.0
+    marker_offset_h: float = 0.0
+
     @property
     def dt(self) -> float:
         # return 每次时间步长 (秒)
